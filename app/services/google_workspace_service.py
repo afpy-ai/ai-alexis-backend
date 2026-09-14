@@ -14,6 +14,7 @@ SCOPES = [
     "https://www.googleapis.com/auth/gmail.readonly",
     "https://www.googleapis.com/auth/gmail.send",
     "https://www.googleapis.com/auth/gmail.compose",
+    "https://www.googleapis.com/auth/gmail.modify", 
 ]
 
 COLLECTION_NAME = "google_user_tokens"
@@ -158,6 +159,68 @@ class GoogleWorkspaceService:
             "end": created_event.get("end"),
         }
 
+    @classmethod
+    def find_events_by_query(cls, user_id: str, query: str, max_results: int = 5) -> List[Dict[str, Any]]:
+        """Busca eventos por texto (resumen/título) para obtener sus IDs."""
+        creds = cls.get_credentials(user_id)
+        if not creds:
+            raise ValueError("Cuenta de Google no conectada.")
+
+        service = build("calendar", "v3", credentials=creds)
+        now = datetime.now(timezone.utc).isoformat()
+
+        events_result = service.events().list(
+            calendarId="primary",
+            q=query,
+            timeMin=now,
+            maxResults=max_results,
+            singleEvents=True,
+            orderBy="startTime"
+        ).execute()
+
+        return events_result.get("items", [])
+
+    @classmethod
+    def delete_event(cls, user_id: str, event_id: str) -> bool:
+        """Elimina un evento de Google Calendar por su ID."""
+        creds = cls.get_credentials(user_id)
+        if not creds:
+            raise ValueError("Cuenta de Google no conectada.")
+
+        service = build("calendar", "v3", credentials=creds)
+        service.events().delete(calendarId="primary", eventId=event_id).execute()
+        return True
+
+    @classmethod
+    def update_event_time(
+        cls,
+        user_id: str,
+        event_id: str,
+        new_start_iso: str,
+        new_end_iso: str,
+        new_summary: Optional[str] = None,
+        timezone_str: str = "Europe/Madrid"
+    ) -> Dict[str, Any]:
+        """Modifica la fecha, hora o título de un evento existente."""
+        creds = cls.get_credentials(user_id)
+        if not creds:
+            raise ValueError("Cuenta de Google no conectada.")
+
+        service = build("calendar", "v3", credentials=creds)
+        event = service.events().get(calendarId="primary", eventId=event_id).execute()
+
+        event["start"] = {"dateTime": new_start_iso, "timeZone": timezone_str}
+        event["end"] = {"dateTime": new_end_iso, "timeZone": timezone_str}
+        if new_summary:
+            event["summary"] = new_summary
+
+        updated_event = service.events().update(
+            calendarId="primary",
+            eventId=event_id,
+            body=event
+        ).execute()
+        return updated_event
+
     # ==========================================
     #                  GMAIL
     # ==========================================
@@ -238,3 +301,30 @@ class GoogleWorkspaceService:
         ).execute()
 
         return {"id": draft.get("id"), "status": "draft_created"}
+
+    @classmethod
+    def trash_email_by_query(cls, user_id: str, query: str) -> Optional[Dict[str, str]]:
+        """Busca el correo más reciente que coincida con la consulta y lo mueve a la papelera."""
+        creds = cls.get_credentials(user_id)
+        if not creds:
+            raise ValueError("Cuenta de Google no conectada.")
+
+        service = build("gmail", "v1", credentials=creds)
+        results = service.users().messages().list(userId="me", q=query, maxResults=1).execute()
+        messages = results.get("messages", [])
+
+        if not messages:
+            return None
+
+        msg_id = messages[0]["id"]
+        # Obtener asunto antes de enviarlo a la papelera para confirmar al usuario
+        msg_data = service.users().messages().get(
+            userId="me",
+            id=msg_id,
+            format="metadata",
+            metadataHeaders=["Subject"]
+        ).execute()
+        subject = next((h["value"] for h in msg_data.get("payload", {}).get("headers", []) if h["name"] == "Subject"), "Sin Asunto")
+
+        service.users().messages().trash(userId="me", id=msg_id).execute()
+        return {"id": msg_id, "subject": subject}

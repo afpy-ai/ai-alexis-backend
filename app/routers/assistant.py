@@ -7,6 +7,7 @@ import time
 import uuid
 import base64
 import asyncio
+import logging
 from typing import Optional, Any
 from datetime import datetime
 from pathlib import Path
@@ -29,9 +30,7 @@ from app.services.news_service import buscar_noticias
 from app.services.rag_service import extract_text_from_pdf, index_document_content, vector_search
 from app.services.tts_service import sintetizar_voz_neural
 from app.core.database import db, profiles_collection, history_collection, conversations_collection
-
 from app.services.google_workspace_service import GoogleWorkspaceService
-import logging
 
 # --- CONFIGURACIÓN DE MODELOS ---
 TEXT_MODEL = "groq/openai/gpt-oss-120b"
@@ -42,6 +41,11 @@ ruta_env = ruta_raiz / ".env"
 load_dotenv(dotenv_path=ruta_env)
 
 router = APIRouter(prefix="/assistant", tags=["AI Alexis Assistant"])
+
+# --- CONFIGURACIÓN DE LOGGING, REGEX Y ZONA HORARIA ---
+logger = logging.getLogger("ai_alexis")
+EMAIL_REGEX = re.compile(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$")
+USER_TIMEZONE = "Europe/Madrid"
 
 # --- CACHÉ EN MEMORIA CON TTL ---
 _cache = {}
@@ -63,13 +67,7 @@ def get_cached(key: str, cache_type: str) -> Optional[Any]:
 def set_cached(key: str, value: Any, cache_type: str):
     _cache[key] = (value, time.time())
 
-
-# --- CONFIGURACIÓN DE FECHAS, ZONA HORARIA Y EMAILS
-logger = logging.getLogger("ai_alexis")
-EMAIL_REGEX = re.compile(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$")
-USER_TIMEZONE = "Europe/Madrid"
-
-
+# --- VALIDACIONES BÁSICAS ---
 def validar_fecha_iso(cadena_iso: str) -> bool:
     """Comprueba si la cadena tiene un formato ISO 8601 convertible a datetime."""
     try:
@@ -77,7 +75,6 @@ def validar_fecha_iso(cadena_iso: str) -> bool:
         return True
     except (ValueError, TypeError):
         return False
-
 
 def validar_email(email_str: str) -> bool:
     """Verifica que el email cumpla con una estructura estándar."""
@@ -110,9 +107,8 @@ async def generar_titulo_inteligente(user_text: str, api_key: str = None) -> str
             if titulo and len(titulo) >= 3 and len(titulo) <= 35:
                 return titulo
         except Exception as e:
-            print(f"Error generando título con LLM: {e}")
+            logger.warning(f"Error generando título con LLM: {e}")
 
-    # Fallback inteligente eliminando palabras vacías comunes
     stopwords = {"dame", "dime", "explicame", "explícame", "quiero", "saber", "como", "cómo", "funciona", "el", "la", "los", "las", "un", "una", "de", "del", "en", "para", "por", "que", "qué", "sobre", "🎙️", "📸"}
     palabras = [p for p in re.sub(r'[^\w\s]', '', texto_limpio).split() if p.lower() not in stopwords]
     if palabras:
@@ -138,7 +134,7 @@ def guardar_en_historial(user_id: str, user_text: str, bot_response: str, intent
             upsert=True
         )
     except Exception as e:
-        print(f"⚠️ Error guardando en chat_history: {e}")
+        logger.error(f"Error guardando en chat_history: {e}")
 
 def guardar_en_conversacion(user_id: str, conversation_id: str, user_text: str, bot_response: str, intent: str, title: str = None) -> str:
     if not conversation_id:
@@ -220,9 +216,9 @@ async def extraer_datos_evento(mensaje_usuario: str, api_key: str, tz_name: str 
     now_str = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
     prompt = (
         f"FECHA Y HORA ACTUAL: {now_str} en zona horaria {tz_name}.\n"
-        "Extrae la información para agendar un evento en Google Calendar.\n"
+        "Extrae la información para agendar o actualizar un evento en Google Calendar.\n"
         "REGLAS OBLIGATORIAS:\n"
-        "1. Si el usuario NO especifica un día o momento concreto (por ejemplo: 'en algún momento', 'luego', 'algún día'), devuelve: {\"summary\": null, \"start_time_iso\": null, \"end_time_iso\": null}\n"
+        "1. Si el usuario NO especifica un día o momento concreto (ejemplo: 'en algún momento', 'luego', 'algún día'), devuelve: {\"summary\": null, \"start_time_iso\": null, \"end_time_iso\": null}\n"
         "2. Calcula la fecha y hora de inicio basándote en la fecha actual sin convertir a UTC.\n"
         "3. Duración por defecto: 1 hora.\n"
         "Responde ÚNICAMENTE un JSON válido (sin Markdown ni bloques de código):\n"
@@ -242,13 +238,31 @@ async def extraer_datos_evento(mensaje_usuario: str, api_key: str, tz_name: str 
         logger.error(f"Error parseando JSON de evento: {e}")
         return None
 
+async def extraer_datos_borrado_evento(mensaje_usuario: str, api_key: str) -> Optional[str]:
+    """Extrae el término de búsqueda del evento a eliminar (ej. 'reunión técnica')."""
+    prompt = (
+        "Extrae el título o término clave del evento de calendario que el usuario quiere eliminar o cancelar.\n"
+        "Devuelve ÚNICAMENTE el término clave sin comillas ni puntuación adicional.\n\n"
+        f"Mensaje: {mensaje_usuario}"
+    )
+    try:
+        res = await litellm.acompletion(
+            model=TEXT_MODEL,
+            api_key=api_key,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.0
+        )
+        return res.choices[0].message.content.strip().replace('"', '').replace("'", "")
+    except Exception:
+        return None
+
 async def extraer_datos_email(mensaje_usuario: str, api_key: str) -> dict:
     """Extrae destinatario, asunto y cuerpo para enviar o redactar un correo."""
     prompt = (
         "Extrae los campos 'to', 'subject' y 'body' para un correo electrónico.\n"
         "REGLAS OBLIGATORIAS:\n"
         "1. Extrae la dirección exacta indicada por el usuario.\n"
-        "2. Si el usuario menciona solo un nombre sin '@' ni dominio (ejemplo: 'carlos', 'juan_perez'), pon \"to\": null. PROHIBIDO autocompletar con dominios como @example.com o @gmail.com.\n"
+        "2. Si el usuario menciona solo un nombre sin '@' ni dominio (ejemplo: 'carlos', 'juan_perez'), pon \"to\": null. PROHIBIDO autocompletar con dominios ficticios como @example.com o @gmail.com.\n"
         "Responde ÚNICAMENTE un JSON válido (sin Markdown ni bloques de código):\n"
         '{"to": "correo@dominio.com o null", "subject": "Asunto conciso", "body": "Texto del correo"}\n\n'
         f"Mensaje: {mensaje_usuario}"
@@ -266,6 +280,25 @@ async def extraer_datos_email(mensaje_usuario: str, api_key: str) -> dict:
         logger.error(f"Error extrayendo datos de email: {e}")
         return None
 
+async def extraer_query_borrado_email(mensaje_usuario: str, api_key: str) -> Optional[str]:
+    """Extrae la query de búsqueda para Gmail (ej. 'from:chollometro' o el asunto)."""
+    prompt = (
+        "Convierte la orden del usuario en una consulta de búsqueda para Gmail (formato 'from:nombre', 'subject:asunto' o palabras clave).\n"
+        "REGLA CRÍTICA: Si el usuario pide borrar el 'último correo' o el 'más reciente' sin dar nombres o remitentes, responde exactamente: label:INBOX\n"
+        "Devuelve ÚNICAMENTE la consulta de búsqueda, sin explicaciones ni comillas.\n\n"
+        f"Mensaje: {mensaje_usuario}"
+    )
+    try:
+        res = await litellm.acompletion(
+            model=TEXT_MODEL,
+            api_key=api_key,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.0
+        )
+        return res.choices[0].message.content.strip().replace('"', '').replace("'", "")
+    except Exception:
+        return None
+
 def buscar_en_internet(query: str) -> str:
     tavily_key = os.getenv("TAVILY_API_KEY")
     if tavily_key:
@@ -279,7 +312,7 @@ def buscar_en_internet(query: str) -> str:
                     contexto += f"[{i}] Fuente: {r.get('title')}\nInformación: {r.get('content')}\n\n"
                 return contexto
         except Exception as e:
-            print(f"⚠️ Error en Tavily API: {e}")
+            logger.warning(f"Error en Tavily API: {e}")
 
     try:
         with DDGS() as ddgs:
@@ -292,7 +325,7 @@ def buscar_en_internet(query: str) -> str:
                     contexto += f"[{i}] Fuente: {titulo}\nInformación: {cuerpo}\n\n"
                 return contexto
     except Exception as e:
-        print(f"⚠️ Error en DuckDuckGo: {e}")
+        logger.warning(f"Error en DuckDuckGo: {e}")
 
     return "No se encontraron resultados actualizados en la web."
 
@@ -313,7 +346,7 @@ async def generar_stream_alexis(
     texto_acumulado = ""
     intent_detectado = "GENERAL_CHAT"
 
-    # 1. Determinación y generación temprana del título
+    # 1. Determinación temprana del título
     doc_previo = conversations_collection.find_one({"_id": conv_id})
     es_nuevo = (doc_previo is None or len(doc_previo.get("messages", [])) == 0)
 
@@ -330,336 +363,351 @@ async def generar_stream_alexis(
 
             gemini_key = os.getenv("GEMINI_API_KEY")
             if not gemini_key:
-                err_msg = "⚠️ Falta configurar la variable GEMINI_API_KEY en el servidor."
-                yield f"data: {json.dumps({'token': err_msg})}\n\n"
-                guardar_en_conversacion(user_id, conv_id, message or "📸 [Imagen]", err_msg, intent_detectado, title=titulo_chat)
-                yield "data: [DONE]\n\n"
-                return
+                texto_acumulado = "⚠️ Falta configurar la variable GEMINI_API_KEY en el servidor."
+            else:
+                client = genai.Client(api_key=gemini_key)
+                image_bytes = base64.b64decode(image_base64)
+                texto_usuario = message.strip() if message and message.strip() else "Analiza y describe esta imagen en detalle."
+                prompt_vision = (
+                    "Eres AI Alexis, un asistente virtual directo, técnico y elegante.\n"
+                    f"Consulta del usuario: {texto_usuario}\n"
+                    "Responde de forma concisa, profesional y en español."
+                )
+                response = client.models.generate_content(
+                    model=VISION_MODEL,
+                    contents=[prompt_vision, types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg")]
+                )
+                texto_acumulado = response.text.strip()
 
-            client = genai.Client(api_key=gemini_key)
-            image_bytes = base64.b64decode(image_base64)
-            texto_usuario = message.strip() if message and message.strip() else "Analiza y describe esta imagen en detalle."
-
-            prompt_vision = (
-                "Eres AI Alexis, un asistente virtual directo, técnico y elegante.\n"
-                f"Consulta del usuario: {texto_usuario}\n"
-                "Responde de forma concisa, profesional y en español."
-            )
-            response = client.models.generate_content(
-                model=VISION_MODEL,
-                contents=[prompt_vision, types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg")]
-            )
-            texto_acumulado = response.text.strip()
-            yield f"data: {json.dumps({'token': texto_acumulado})}\n\n"
-            guardar_en_conversacion(user_id, conv_id, message or "📸 [Imagen]", texto_acumulado, intent_detectado, title=titulo_chat)
-            yield "data: [DONE]\n\n"
-            return
-
-        # B. CLASIFICACIÓN DE INTENCIÓN
-        mensaje_lower = message.lower()
-        palabras_clima = ["tiempo", "clima", "temperatura", "grados", "lluvia", "meteorológico", "soleado", "nublado", "viento"]
-        palabras_calendario = ["calendario", "agenda", "reunión", "reunion", "cita", "agendar", "evento", "recordatorio"]
-        palabras_gmail = ["correo", "correos", "email", "emails", "gmail", "bandeja de entrada", "inbox", "redactar"]
-
-        if any(p in mensaje_lower for p in palabras_clima):
-            intent_detectado = "WEATHER"
-        elif any(p in mensaje_lower for p in palabras_calendario):
-            intent_detectado = "CALENDAR"
-        elif any(p in mensaje_lower for p in palabras_gmail):
-            intent_detectado = "GMAIL"
+        # B. CLASIFICACIÓN DE INTENCIÓN (TEXTO)
         else:
-            system_prompt = (
-                "Eres el clasificador de intenciones de AI Alexis.\n"
-                "Responde ÚNICAMENTE con una de estas siete palabras en mayúsculas:\n"
-                "- 'WEATHER', 'SEARCH', 'CV_OPTIMIZATION', 'DOMOTICS_CONTROL', 'CALENDAR', 'GMAIL', 'GENERAL_CHAT'."
-            )
-            clasif = await litellm.acompletion(
-                model=TEXT_MODEL,
-                api_key=api_key,
-                messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": message}],
-                temperature=0.0
-            )
-            intent_detectado = re.sub(r'[^A-Z_]', '', clasif.choices[0].message.content.strip().upper()) or "GENERAL_CHAT"
+            mensaje_lower = message.lower()
+            palabras_clima = ["tiempo", "clima", "temperatura", "grados", "lluvia", "meteorológico", "soleado", "nublado", "viento"]
+            palabras_calendario = ["calendario", "agenda", "reunión", "reunion", "cita", "agendar", "evento", "recordatorio"]
+            palabras_gmail = ["correo", "correos", "email", "emails", "gmail", "bandeja de entrada", "inbox", "redactar", "mensaje", "papelera"]
 
-        # Emitir conversation_id y title al frontend en el primer paquete
-        yield f"data: {json.dumps({'intent': intent_detectado, 'conversation_id': conv_id, 'title': titulo_chat, 'token': ''})}\n\n"
+            if any(p in mensaje_lower for p in palabras_clima):
+                intent_detectado = "WEATHER"
+            elif any(p in mensaje_lower for p in palabras_calendario):
+                intent_detectado = "CALENDAR"
+            elif any(p in mensaje_lower for p in palabras_gmail):
+                intent_detectado = "GMAIL"
+            else:
+                system_prompt = (
+                    "Eres el clasificador de intenciones de AI Alexis.\n"
+                    "Responde ÚNICAMENTE con una de estas siete palabras en mayúsculas:\n"
+                    "- 'WEATHER', 'SEARCH', 'CV_OPTIMIZATION', 'DOMOTICS_CONTROL', 'CALENDAR', 'GMAIL', 'GENERAL_CHAT'."
+                )
+                clasif = await litellm.acompletion(
+                    model=TEXT_MODEL,
+                    api_key=api_key,
+                    messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": message}],
+                    temperature=0.0
+                )
+                intent_detectado = re.sub(r'[^A-Z_]', '', clasif.choices[0].message.content.strip().upper()) or "GENERAL_CHAT"
 
-        # C. PREPARACIÓN DE CONTEXTO POR INTENCIÓN
-        mensajes_para_llm = []
+            yield f"data: {json.dumps({'intent': intent_detectado, 'conversation_id': conv_id, 'title': titulo_chat, 'token': ''})}\n\n"
 
-        if "WEATHER" in intent_detectado:
-            res_loc = await litellm.acompletion(
-                model=TEXT_MODEL,
-                api_key=api_key,
-                messages=[
-                    {"role": "system", "content": "Extrae SOLO la ciudad/municipio. Si no hay, responde 'Vigo'."},
-                    {"role": "user", "content": message}
-                ],
-                temperature=0.0
-            )
-            ubicacion = re.sub(r'[^a-zA-ZáéíóúÁÉÍÓÚñÑ\s]', '', res_loc.choices[0].message.content.strip()) or "Vigo"
-            dias = 1 if ("mañana" in mensaje_lower or "manana" in mensaje_lower) else 0
+            # C. PROCESAMIENTO SEGÚN INTENCIÓN
+            mensajes_para_llm = []
 
-            cache_key = f"weather_{ubicacion.lower()}_{dias}"
-            datos_clima = get_cached(cache_key, "weather")
-            if not datos_clima:
-                datos_clima = await consultar_clima_open_meteo(ubicacion, dias=dias)
-                set_cached(cache_key, datos_clima, "weather")
+            if "WEATHER" in intent_detectado:
+                res_loc = await litellm.acompletion(
+                    model=TEXT_MODEL,
+                    api_key=api_key,
+                    messages=[
+                        {"role": "system", "content": "Extrae SOLO la ciudad/municipio. Si no hay, responde 'Vigo'."},
+                        {"role": "user", "content": message}
+                    ],
+                    temperature=0.0
+                )
+                ubicacion = re.sub(r'[^a-zA-ZáéíóúÁÉÍÓÚñÑ\s]', '', res_loc.choices[0].message.content.strip()) or "Vigo"
+                dias = 1 if ("mañana" in mensaje_lower or "manana" in mensaje_lower) else 0
 
-            prompt_clima = (
-                "Eres AI Alexis (J.A.R.V.I.S.). Responde de forma clara y directa con los datos meteorológicos.\n"
-                "Presenta la información en lista con viñetas (*), negritas en valores clave y sin enlaces externos.\n\n"
-                f"DATOS OPEN-METEO (JSON):\n{json.dumps(datos_clima, ensure_ascii=False)}\n\n"
-                f"Consulta: {message}"
-            )
-            mensajes_para_llm = [{"role": "user", "content": prompt_clima}]
+                cache_key = f"weather_{ubicacion.lower()}_{dias}"
+                datos_clima = get_cached(cache_key, "weather")
+                if not datos_clima:
+                    datos_clima = await consultar_clima_open_meteo(ubicacion, dias=dias)
+                    set_cached(cache_key, datos_clima, "weather")
 
-        elif "SEARCH" in intent_detectado:
-            palabras_noticias = ["noticia", "titular", "periódico", "actualidad", "última hora"]
-            es_noticias = any(p in mensaje_lower for p in palabras_noticias)
-            tema = optimizar_query_busqueda(message, api_key)
+                prompt_clima = (
+                    "Eres AI Alexis (J.A.R.V.I.S.). Responde de forma clara y directa con los datos meteorológicos.\n"
+                    "Presenta la información en lista con viñetas (*), negritas en valores clave y sin enlaces externos.\n\n"
+                    f"DATOS OPEN-METEO (JSON):\n{json.dumps(datos_clima, ensure_ascii=False)}\n\nConsulta: {message}"
+                )
+                mensajes_para_llm = [{"role": "user", "content": prompt_clima}]
 
-            if es_noticias:
-                cache_key = f"news_{tema.lower()}"
-                noticias_raw = get_cached(cache_key, "news")
-                if not noticias_raw:
-                    noticias_raw = await buscar_noticias(query=tema)
+            elif "SEARCH" in intent_detectado:
+                palabras_noticias = ["noticia", "titular", "periódico", "actualidad", "última hora"]
+                es_noticias = any(p in mensaje_lower for p in palabras_noticias)
+                tema = optimizar_query_busqueda(message, api_key)
+
+                if es_noticias:
+                    cache_key = f"news_{tema.lower()}"
+                    noticias_raw = get_cached(cache_key, "news")
                     if not noticias_raw:
-                        noticias_raw = buscar_en_internet(f"noticias actualidad {tema} 2026")
-                    set_cached(cache_key, noticias_raw, "news")
+                        noticias_raw = await buscar_noticias(query=tema) or buscar_en_internet(f"noticias actualidad {tema} 2026")
+                        set_cached(cache_key, noticias_raw, "news")
 
-                prompt_search = (
-                    "Eres AI Alexis (J.A.R.V.I.S.). FECHA ACTUAL: Año 2026.\n"
-                    "Presenta los titulares con viñetas (*), fuentes entre paréntesis y enlaces [Leer más](url).\n\n"
-                    f"NOTICIAS:\n{noticias_raw}\n\nConsulta: {message}"
-                )
-            else:
-                cache_key = f"web_{tema.lower()}"
-                contexto_web = get_cached(cache_key, "web")
-                if not contexto_web:
-                    contexto_web = buscar_en_internet(tema)
-                    set_cached(cache_key, contexto_web, "web")
-
-                prompt_search = (
-                    "Eres AI Alexis (J.A.R.V.I.S.). FECHA ACTUAL: Año 2026.\n"
-                    "Responde basándote en estos datos en formato de lista con viñetas (*):\n\n"
-                    f"INFORMACIÓN WEB:\n{contexto_web}\n\nConsulta: {message}"
-                )
-            mensajes_para_llm = [{"role": "user", "content": prompt_search}]
-
-        elif "CALENDAR" in intent_detectado:
-            creds = GoogleWorkspaceService.get_credentials(user_id)
-            if not creds:
-                texto_acumulado = "⚠️ No tienes vinculada tu cuenta de Google Workspace. Conéctala desde la barra superior para gestionar tu agenda."
-                yield f"data: {json.dumps({'token': texto_acumulado})}\n\n"
-                guardar_en_conversacion(user_id, conv_id, message, texto_acumulado, intent_detectado, title=titulo_chat)
-                yield "data: [DONE]\n\n"
-                return
-
-            palabras_consulta = ["qué tengo", "que tengo", "cuáles", "cuales", "ver agenda", "listar", "próximos", "proximos", "tengo algo", "revisar agenda"]
-            es_consulta_explicita = any(q in mensaje_lower for q in palabras_consulta)
-            patron_crear = r'\b(crear|crea|añadir|añade|agrega|agendar|agenda|programa una|programa un|nuevo evento|nueva cita|nueva reunión)\b'
-            es_creacion = bool(re.search(patron_crear, mensaje_lower)) and not es_consulta_explicita
-
-            if es_creacion:
-                datos_ev = await extraer_datos_evento(message, api_key, tz_name=USER_TIMEZONE)
-                start_iso = datos_ev.get("start_time_iso") if datos_ev else None
-                end_iso = datos_ev.get("end_time_iso") if datos_ev else None
-
-                # Validación de formato previo a la API
-                if not datos_ev or not validar_fecha_iso(start_iso) or not validar_fecha_iso(end_iso):
-                    texto_acumulado = "No pude determinar una fecha u hora válida para agendar la cita. Especifica el día y la hora con claridad (por ejemplo: *mañana a las 10:00*)."
-                else:
-                    try:
-                        nuevo_ev = GoogleWorkspaceService.create_event(
-                            user_id=user_id,
-                            summary=datos_ev.get("summary", "Cita de trabajo"),
-                            start_time_iso=start_iso,
-                            end_time_iso=end_iso,
-                            description=datos_ev.get("description", ""),
-                            timezone_str=USER_TIMEZONE
-                        )
-                        texto_acumulado = (
-                            f"📅 **Evento agendado con éxito**\n\n"
-                            f"* **Título:** {nuevo_ev.get('summary')}\n"
-                            f"* **Inicio:** `{nuevo_ev.get('start', {}).get('dateTime', start_iso)}`\n"
-                            f"* **Fin:** `{nuevo_ev.get('end', {}).get('dateTime', end_iso)}`\n"
-                            f"* **Enlace:** [Abrir en Google Calendar]({nuevo_ev.get('htmlLink')})"
-                        )
-                        logger.info(f"Evento creado para user_id={user_id}, conv_id={conv_id}")
-                    except Exception as e:
-                        logger.error(f"Error creando evento para user_id={user_id}: {e}")
-                        texto_acumulado = f"⚠️ Ocurrió un fallo en el servicio de Calendar: {str(e)}"
-
-                yield f"data: {json.dumps({'token': texto_acumulado})}\n\n"
-                guardar_en_conversacion(user_id, conv_id, message, texto_acumulado, intent_detectado, title=titulo_chat)
-                yield "data: [DONE]\n\n"
-                return
-            else:
-                try:
-                    eventos = GoogleWorkspaceService.list_upcoming_events(user_id=user_id, max_results=6)
-                    prompt_agenda = (
-                        "Eres AI Alexis. Presenta los próximos eventos de la agenda del usuario.\n"
-                        "Formato: lista con viñetas (*), negrita en títulos y fechas legibles en español.\n"
-                        "Si la lista está vacía, indica amablemente que la agenda está despejada.\n\n"
-                        f"EVENTOS OBTENIDOS:\n{json.dumps(eventos, ensure_ascii=False)}\n\nConsulta: {message}"
+                    prompt_search = (
+                        "Eres AI Alexis (J.A.R.V.I.S.). FECHA ACTUAL: Año 2026.\n"
+                        "Presenta los titulares con viñetas (*), fuentes entre paréntesis y enlaces [Leer más](url).\n\n"
+                        f"NOTICIAS:\n{noticias_raw}\n\nConsulta: {message}"
                     )
-                    mensajes_para_llm = [{"role": "user", "content": prompt_agenda}]
-                except Exception as e:
-                    logger.error(f"Error listando eventos para user_id={user_id}: {e}")
-                    texto_acumulado = f"⚠️ No pude consultar tu calendario: {str(e)}"
-                    yield f"data: {json.dumps({'token': texto_acumulado})}\n\n"
-                    guardar_en_conversacion(user_id, conv_id, message, texto_acumulado, intent_detectado, title=titulo_chat)
-                    yield "data: [DONE]\n\n"
-                    return
-
-        elif "GMAIL" in intent_detectado:
-            creds = GoogleWorkspaceService.get_credentials(user_id)
-            if not creds:
-                texto_acumulado = "⚠️ Tu cuenta de Google no está conectada. Conéctala desde la barra superior para gestionar Gmail."
-                yield f"data: {json.dumps({'token': texto_acumulado})}\n\n"
-                guardar_en_conversacion(user_id, conv_id, message, texto_acumulado, intent_detectado, title=titulo_chat)
-                yield "data: [DONE]\n\n"
-                return
-
-            palabras_enviar = ["enviar", "manda", "envía", "redactar", "escribir", "borrador"]
-            es_envio_o_borrador = any(w in mensaje_lower for w in palabras_enviar)
-
-            if es_envio_o_borrador:
-                datos_mail = await extraer_datos_email(message, api_key)
-                destinatario = datos_mail.get("to") if datos_mail else None
-
-                # Validación de email antes de procesar
-                if not datos_mail or not validar_email(destinatario):
-                    texto_acumulado = "Debes proporcionar una dirección de correo destinataria válida (ejemplo: `nombre@dominio.com`) para redactar o enviar el mensaje."
                 else:
-                    solo_borrador = "borrador" in mensaje_lower or "redacta" in mensaje_lower
-                    asunto = datos_mail.get("subject", "Sin Asunto").strip() or "Sin Asunto"
-                    cuerpo = datos_mail.get("body", "").strip()
+                    cache_key = f"web_{tema.lower()}"
+                    contexto_web = get_cached(cache_key, "web")
+                    if not contexto_web:
+                        contexto_web = buscar_en_internet(tema)
+                        set_cached(cache_key, contexto_web, "web")
 
-                    try:
-                        if solo_borrador:
-                            GoogleWorkspaceService.create_draft(
-                                user_id=user_id,
-                                to=destinatario,
-                                subject=asunto,
-                                body=cuerpo
-                            )
-                            texto_acumulado = (
-                                f"✉️ **Borrador creado en Gmail**\n\n"
-                                f"* **Para:** `{destinatario}`\n"
-                                f"* **Asunto:** {asunto}\n"
-                                f"* **Cuerpo:** {cuerpo}"
-                            )
-                            logger.info(f"Borrador creado para user_id={user_id}, conv_id={conv_id}")
+                    prompt_search = (
+                        "Eres AI Alexis (J.A.R.V.I.S.). FECHA ACTUAL: Año 2026.\n"
+                        "Responde basándote en estos datos en formato de lista con viñetas (*):\n\n"
+                        f"INFORMACIÓN WEB:\n{contexto_web}\n\nConsulta: {message}"
+                    )
+                mensajes_para_llm = [{"role": "user", "content": prompt_search}]
+
+            elif "CALENDAR" in intent_detectado:
+                creds = GoogleWorkspaceService.get_credentials(user_id)
+                if not creds:
+                    texto_acumulado = "⚠️ No tienes vinculada tu cuenta de Google Workspace. Conéctala desde la barra superior para gestionar tu agenda."
+                else:
+                    es_borrado = any(w in mensaje_lower for w in ["eliminar", "borrar", "cancela", "cancelar", "quitar"])
+                    es_actualizacion = any(w in mensaje_lower for w in ["mover", "cambiar", "reprogramar", "posponer", "aplazar", "actualizar"])
+                    palabras_consulta = ["qué tengo", "que tengo", "cuáles", "cuales", "ver agenda", "listar", "próximos", "proximos", "tengo algo", "revisar agenda"]
+                    es_consulta_explicita = any(q in mensaje_lower for q in palabras_consulta)
+                    patron_crear = r'\b(crear|crea|añadir|añade|agrega|agendar|agenda|programa una|programa un|nuevo evento|nueva cita|nueva reunión)\b'
+                    es_creacion = bool(re.search(patron_crear, mensaje_lower)) and not es_consulta_explicita
+
+                    # 1. Borrado de evento
+                    if es_borrado:
+                        termino = await extraer_datos_borrado_evento(message, api_key)
+                        try:
+                            eventos = GoogleWorkspaceService.find_events_by_query(user_id, termino or message, max_results=1)
+                            if eventos:
+                                ev = eventos[0]
+                                GoogleWorkspaceService.delete_event(user_id, ev["id"])
+                                texto_acumulado = f"🗑️ **Evento eliminado:** *{ev.get('summary', 'Sin título')}* programado para `{ev.get('start', {}).get('dateTime', 'hora no disponible')}`."
+                                logger.info(f"Evento eliminado: {ev['id']} por user_id={user_id}")
+                            else:
+                                texto_acumulado = f"⚠️ No encontré ningún evento próximo que coincida con '{termino}' para eliminar."
+                        except Exception as e:
+                            logger.error(f"Error borrando evento: {e}")
+                            texto_acumulado = f"⚠️ Ocurrió un error al eliminar el evento: {str(e)}"
+
+                    # 2. Actualización de evento
+                    elif es_actualizacion:
+                        datos_ev = await extraer_datos_evento(message, api_key, tz_name=USER_TIMEZONE)
+                        termino = datos_ev.get("summary") if datos_ev else message
+                        start_iso = datos_ev.get("start_time_iso") if datos_ev else None
+                        end_iso = datos_ev.get("end_time_iso") if datos_ev else None
+
+                        if datos_ev and validar_fecha_iso(start_iso) and validar_fecha_iso(end_iso):
+                            try:
+                                eventos = GoogleWorkspaceService.find_events_by_query(user_id, termino or message, max_results=1)
+                                if eventos:
+                                    ev = eventos[0]
+                                    nuevo = GoogleWorkspaceService.update_event_time(
+                                        user_id=user_id,
+                                        event_id=ev["id"],
+                                        new_start_iso=start_iso,
+                                        new_end_iso=end_iso,
+                                        new_summary=datos_ev.get("summary") or ev.get("summary"),
+                                        timezone_str=USER_TIMEZONE
+                                    )
+                                    texto_acumulado = (
+                                        f"🔄 **Evento reprogramado con éxito:**\n\n"
+                                        f"* **Título:** {nuevo.get('summary')}\n"
+                                        f"* **Nueva fecha/hora:** `{nuevo.get('start', {}).get('dateTime')}`\n"
+                                        f"* **Enlace:** [Ver en Calendar]({nuevo.get('htmlLink')})"
+                                    )
+                                    logger.info(f"Evento reprogramado: {ev['id']} por user_id={user_id}")
+                                else:
+                                    texto_acumulado = f"⚠️ No encontré ningún evento próximo con el título '{termino}' para modificar."
+                            except Exception as e:
+                                logger.error(f"Error actualizando evento: {e}")
+                                texto_acumulado = f"⚠️ Ocurrió un error al reprogramar el evento: {str(e)}"
                         else:
-                            GoogleWorkspaceService.send_email(
-                                user_id=user_id,
-                                to=destinatario,
-                                subject=asunto,
-                                body=cuerpo
-                            )
-                            texto_acumulado = (
-                                f"🚀 **Correo enviado exitosamente**\n\n"
-                                f"* **Destinatario:** `{destinatario}`\n"
-                                f"* **Asunto:** {asunto}"
-                            )
-                            logger.info(f"Correo enviado por user_id={user_id}, conv_id={conv_id}")
-                    except Exception as e:
-                        logger.error(f"Error procesando correo para user_id={user_id}: {e}")
-                        texto_acumulado = f"⚠️ Ocurrió un error con el servicio de Gmail: {str(e)}"
+                            texto_acumulado = "⚠️ No pude determinar una nueva fecha y hora válidas para reprogramar la cita."
 
-                yield f"data: {json.dumps({'token': texto_acumulado})}\n\n"
-                guardar_en_conversacion(user_id, conv_id, message, texto_acumulado, intent_detectado, title=titulo_chat)
-                yield "data: [DONE]\n\n"
-                return
-            else:
-                try:
-                    correos = GoogleWorkspaceService.list_unread_emails(user_id=user_id, max_results=5)
-                    prompt_mails = (
-                        "Eres AI Alexis. Resume los correos no leídos del usuario.\n"
-                        "Formato: lista con viñetas (*), indicando remitente en negrita, fecha/hora entre paréntesis, asunto y un breve resumen del contenido.\n"
-                        "Si no hay correos no leídos, confirma que la bandeja está al día.\n\n"
-                        f"CORREOS NO LEÍDOS:\n{json.dumps(correos, ensure_ascii=False)}\n\nConsulta: {message}"
+                    # 3. Creación de evento
+                    elif es_creacion:
+                        datos_ev = await extraer_datos_evento(message, api_key, tz_name=USER_TIMEZONE)
+                        start_iso = datos_ev.get("start_time_iso") if datos_ev else None
+                        end_iso = datos_ev.get("end_time_iso") if datos_ev else None
+
+                        if not datos_ev or not validar_fecha_iso(start_iso) or not validar_fecha_iso(end_iso):
+                            texto_acumulado = "No pude determinar una fecha u hora válida para agendar la cita. Especifica el día y la hora con claridad (por ejemplo: *mañana a las 10:00*)."
+                        else:
+                            try:
+                                nuevo_ev = GoogleWorkspaceService.create_event(
+                                    user_id=user_id,
+                                    summary=datos_ev.get("summary", "Cita de trabajo"),
+                                    start_time_iso=start_iso,
+                                    end_time_iso=end_iso,
+                                    description=datos_ev.get("description", ""),
+                                    timezone_str=USER_TIMEZONE
+                                )
+                                texto_acumulado = (
+                                    f"📅 **Evento agendado con éxito**\n\n"
+                                    f"* **Título:** {nuevo_ev.get('summary')}\n"
+                                    f"* **Inicio:** `{nuevo_ev.get('start', {}).get('dateTime', start_iso)}`\n"
+                                    f"* **Fin:** `{nuevo_ev.get('end', {}).get('dateTime', end_iso)}`\n"
+                                    f"* **Enlace:** [Abrir en Google Calendar]({nuevo_ev.get('htmlLink')})"
+                                )
+                                logger.info(f"Evento creado para user_id={user_id}, conv_id={conv_id}")
+                            except Exception as e:
+                                logger.error(f"Error creando evento: {e}")
+                                texto_acumulado = f"⚠️ Ocurrió un fallo en el servicio de Calendar: {str(e)}"
+                    # 4. Listado de agenda
+                    else:
+                        try:
+                            eventos = GoogleWorkspaceService.list_upcoming_events(user_id=user_id, max_results=6)
+                            prompt_agenda = (
+                                "Eres AI Alexis. Presenta los próximos eventos de la agenda del usuario.\n"
+                                "Formato: lista con viñetas (*), negrita en títulos y fechas legibles en español.\n"
+                                "Si la lista está vacía, indica amablemente que la agenda está despejada.\n\n"
+                                f"EVENTOS OBTENIDOS:\n{json.dumps(eventos, ensure_ascii=False)}\n\nConsulta: {message}"
+                            )
+                            mensajes_para_llm = [{"role": "user", "content": prompt_agenda}]
+                        except Exception as e:
+                            logger.error(f"Error listando eventos: {e}")
+                            texto_acumulado = f"⚠️ No pude consultar tu calendario: {str(e)}"
+
+            elif "GMAIL" in intent_detectado:
+                creds = GoogleWorkspaceService.get_credentials(user_id)
+                if not creds:
+                    texto_acumulado = "⚠️ Tu cuenta de Google no está conectada. Conéctala desde la barra superior para gestionar Gmail."
+                else:
+                    acciones_borrar = ["eliminar", "elimina", "borrar", "borra", "quitar", "quita"]
+                    objetos_mail = ["correo", "email", "mensaje", "mail"]
+                    es_borrado_mail = (
+                        (any(a in mensaje_lower for a in acciones_borrar) and any(o in mensaje_lower for o in objetos_mail))
+                        or "papelera" in mensaje_lower
                     )
-                    mensajes_para_llm = [{"role": "user", "content": prompt_mails}]
-                except Exception as e:
-                    logger.error(f"Error listando correos de user_id={user_id}: {e}")
-                    texto_acumulado = f"⚠️ No pude consultar tu bandeja de Gmail: {str(e)}"
-                    yield f"data: {json.dumps({'token': texto_acumulado})}\n\n"
-                    guardar_en_conversacion(user_id, conv_id, message, texto_acumulado, intent_detectado, title=titulo_chat)
-                    yield "data: [DONE]\n\n"
-                    return
 
-        elif "CV_OPTIMIZATION" in intent_detectado:
-            extraction = await litellm.acompletion(
+                    palabras_enviar = ["enviar", "manda", "envía", "redactar", "escribir", "borrador"]
+                    es_envio_o_borrador = any(w in mensaje_lower for w in palabras_enviar) and not es_borrado_mail
+
+                    # 1. Mover a la papelera
+                    if es_borrado_mail:
+                        query_mail = await extraer_query_borrado_email(message, api_key)
+                        try:
+                            resultado_trash = GoogleWorkspaceService.trash_email_by_query(user_id, query_mail or message)
+                            if resultado_trash:
+                                texto_acumulado = (
+                                    f"🗑️ **Correo movido a la papelera:**\n\n"
+                                    f"* **Asunto:** {resultado_trash.get('subject')}\n"
+                                    f"* **ID:** `{resultado_trash.get('id')}`"
+                                )
+                                logger.info(f"Correo movido a papelera: {resultado_trash.get('id')} por user_id={user_id}")
+                            else:
+                                texto_acumulado = "⚠️ No se encontró ningún correo que coincida con esa descripción para enviar a la papelera."
+                        except Exception as e:
+                            logger.error(f"Error borrando correo: {e}")
+                            texto_acumulado = f"⚠️ Error al mover el correo a la papelera: {str(e)}"
+
+                    # 2. Enviar o redactar borrador
+                    elif es_envio_o_borrador:
+                        datos_mail = await extraer_datos_email(message, api_key)
+                        destinatario = datos_mail.get("to") if datos_mail else None
+
+                        if not datos_mail or not validar_email(destinatario):
+                            texto_acumulado = "Debes proporcionar una dirección de correo válida (ejemplo: `nombre@dominio.com`) para redactar o enviar el mensaje."
+                        else:
+                            solo_borrador = "borrador" in mensaje_lower or "redacta" in mensaje_lower
+                            asunto = datos_mail.get("subject", "Sin Asunto").strip() or "Sin Asunto"
+                            cuerpo = datos_mail.get("body", "").strip()
+
+                            try:
+                                if solo_borrador:
+                                    GoogleWorkspaceService.create_draft(user_id=user_id, to=destinatario, subject=asunto, body=cuerpo)
+                                    texto_acumulado = f"✉️ **Borrador creado en Gmail**\n\n* **Para:** `{destinatario}`\n* **Asunto:** {asunto}\n* **Cuerpo:** {cuerpo}"
+                                    logger.info(f"Borrador creado para user_id={user_id}")
+                                else:
+                                    GoogleWorkspaceService.send_email(user_id=user_id, to=destinatario, subject=asunto, body=cuerpo)
+                                    texto_acumulado = f"🚀 **Correo enviado exitosamente**\n\n* **Destinatario:** `{destinatario}`\n* **Asunto:** {asunto}"
+                                    logger.info(f"Correo enviado a {destinatario} por user_id={user_id}")
+                            except Exception as e:
+                                logger.error(f"Error procesando correo: {e}")
+                                texto_acumulado = f"⚠️ Ocurrió un error con el servicio de Gmail: {str(e)}"
+                    # 3. Listar correos no leídos
+                    else:
+                        try:
+                            correos = GoogleWorkspaceService.list_unread_emails(user_id=user_id, max_results=5)
+                            prompt_mails = (
+                                "Eres AI Alexis. Resume los correos no leídos del usuario.\n"
+                                "Formato: lista con viñetas (*), remitente en negrita, fecha/hora entre paréntesis, asunto y resumen.\n"
+                                "Si no hay correos no leídos, confirma que la bandeja está al día.\n\n"
+                                f"CORREOS NO LEÍDOS:\n{json.dumps(correos, ensure_ascii=False)}\n\nConsulta: {message}"
+                            )
+                            mensajes_para_llm = [{"role": "user", "content": prompt_mails}]
+                        except Exception as e:
+                            logger.error(f"Error listando correos: {e}")
+                            texto_acumulado = f"⚠️ No pude consultar tu bandeja de Gmail: {str(e)}"
+
+            elif "CV_OPTIMIZATION" in intent_detectado:
+                extraction = await litellm.acompletion(
+                    model=TEXT_MODEL,
+                    api_key=api_key,
+                    messages=[{"role": "system", "content": "Extrae exclusivamente la descripción del puesto o requisitos."}, {"role": "user", "content": message}],
+                    temperature=0.1
+                )
+                oferta_laboral = extraction.choices[0].message.content.strip()
+                llm_groq = LLM(model=TEXT_MODEL, api_key=api_key)
+                reclutador = Agent(role="Reclutador Técnico", goal="Extraer requisitos clave ATS.", backstory="Experto en screening de perfiles tech.", verbose=False, llm=llm_groq)
+                redactor = Agent(role="Redactor Técnico", goal="Adaptar perfil y CV del usuario.", backstory="Consultor y redactor de perfiles de ingeniería.", verbose=False, llm=llm_groq)
+
+                tarea_analisis = Task(description=f"Oferta laboral:\n{oferta_laboral}", expected_output="Palabras clave y requisitos ATS.", agent=reclutador)
+                tarea_adaptacion = Task(description=f"CV Base:\n{cv_texto}\nAdapta al puesto.", expected_output="Currículum adaptado en Markdown profesional.", agent=redactor)
+
+                orquestador = Crew(agents=[reclutador, redactor], tasks=[tarea_analisis, tarea_adaptacion], process=Process.sequential, memory=False)
+                cv_res = await asyncio.to_thread(orquestador.kickoff)
+                texto_acumulado = f"He optimizado el perfil profesional con éxito:\n\n{str(cv_res)}"
+
+            elif "DOMOTICS_CONTROL" in intent_detectado:
+                texto_acumulado = "Entendido, Alexis. Conectando con los sistemas de domótica... (Módulo IoT en desarrollo)."
+
+            else:
+                historial_previo = []
+                if doc_previo and "messages" in doc_previo:
+                    for m in doc_previo["messages"][-6:]:
+                        historial_previo.append({"role": m["role"], "content": m["content"]})
+
+                contexto_perfil = cv_texto[:1500] if cv_texto else "Sin perfil."
+                contexto_doc = f"\n--- BASE DE CONOCIMIENTO (RAG) ---\n{rag_context}\n---------------------------------\n" if rag_context else ""
+
+                prompt_sistema = {
+                    "role": "system",
+                    "content": (
+                        f"Eres AI Alexis (J.A.R.V.I.S.). Asistente leal, inteligente y técnico.\n"
+                        f"Perfil del usuario:\n{contexto_perfil}\n{contexto_doc}\n"
+                        "REGLAS OBLIGATORIAS:\n"
+                        "1. Formato visual: Listas con viñetas (*), negritas en conceptos clave y sin tablas Markdown (|).\n"
+                        "2. Fórmulas matemáticas: Usa SIEMPRE formato LaTeX estándar ($$ para bloque, $ para línea).\n"
+                        "3. Responde siempre en español, de forma concisa y elegante."
+                    )
+                }
+                mensajes_para_llm = [prompt_sistema] + historial_previo + [{"role": "user", "content": message}]
+
+        # D. SALIDA: RESPUESTA DIRECTA O STREAMING DEL LLM
+        if texto_acumulado:
+            yield f"data: {json.dumps({'token': texto_acumulado})}\n\n"
+        elif mensajes_para_llm:
+            response_stream = await litellm.acompletion(
                 model=TEXT_MODEL,
                 api_key=api_key,
-                messages=[{"role": "system", "content": "Extrae exclusivamente la descripción del puesto o requisitos."}, {"role": "user", "content": message}],
-                temperature=0.1
+                messages=mensajes_para_llm,
+                stream=True
             )
-            oferta_laboral = extraction.choices[0].message.content.strip()
+            async for chunk in response_stream:
+                token = chunk.choices[0].delta.content or ""
+                if token:
+                    texto_acumulado += token
+                    yield f"data: {json.dumps({'token': token})}\n\n"
 
-            llm_groq = LLM(model=TEXT_MODEL, api_key=api_key)
-            reclutador = Agent(role="Reclutador Técnico", goal="Extraer requisitos clave ATS.", backstory="Experto en screening de perfiles tech.", verbose=False, llm=llm_groq)
-            redactor = Agent(role="Redactor Técnico", goal="Adaptar perfil y CV del usuario.", backstory="Consultor y redactor de perfiles de ingeniería.", verbose=False, llm=llm_groq)
-
-            tarea_analisis = Task(description=f"Oferta laboral:\n{oferta_laboral}", expected_output="Palabras clave y requisitos ATS.", agent=reclutador)
-            tarea_adaptacion = Task(description=f"CV Base:\n{cv_texto}\nAdapta al puesto.", expected_output="Currículum adaptado en Markdown profesional.", agent=redactor)
-
-            orquestador = Crew(agents=[reclutador, redactor], tasks=[tarea_analisis, tarea_adaptacion], process=Process.sequential, memory=False)
-            cv_res = await asyncio.to_thread(orquestador.kickoff)
-
-            texto_acumulado = f"He optimizado el perfil profesional con éxito:\n\n{str(cv_res)}"
-            yield f"data: {json.dumps({'token': texto_acumulado})}\n\n"
-            guardar_en_conversacion(user_id, conv_id, message, texto_acumulado, intent_detectado, title=titulo_chat)
-            yield "data: [DONE]\n\n"
-            return
-
-        elif "DOMOTICS_CONTROL" in intent_detectado:
-            texto_acumulado = "Entendido, Alexis. Conectando con los sistemas de domótica... (Módulo IoT en desarrollo)."
-            yield f"data: {json.dumps({'token': texto_acumulado})}\n\n"
-            guardar_en_conversacion(user_id, conv_id, message, texto_acumulado, intent_detectado, title=titulo_chat)
-            yield "data: [DONE]\n\n"
-            return
-
-        else:
-            historial_previo = []
-            if doc_previo and "messages" in doc_previo:
-                for m in doc_previo["messages"][-6:]:
-                    historial_previo.append({"role": m["role"], "content": m["content"]})
-
-            contexto_perfil = cv_texto[:1500] if cv_texto else "Sin perfil."
-            contexto_doc = f"\n--- BASE DE CONOCIMIENTO (RAG) ---\n{rag_context}\n---------------------------------\n" if rag_context else ""
-
-            prompt_sistema = {
-                "role": "system",
-                "content": (
-                    f"Eres AI Alexis (J.A.R.V.I.S.). Asistente leal, inteligente y técnico.\n"
-                    f"Perfil del usuario:\n{contexto_perfil}\n{contexto_doc}\n"
-                    "REGLAS OBLIGATORIAS:\n"
-                    "1. Formato visual: Listas con viñetas (*), negritas en conceptos clave y sin tablas Markdown (|).\n"
-                    "2. Fórmulas matemáticas: Usa SIEMPRE formato LaTeX estándar con delimitadores $$ para ecuaciones en bloque y $ para fórmulas en línea.\n"
-                    "3. Responde siempre en español, de forma concisa y elegante."
-                )
-            }
-            mensajes_para_llm = [prompt_sistema] + historial_previo + [{"role": "user", "content": message}]
-
-        # D. TRANSMISIÓN DE TOKENS (STREAMING)
-        response_stream = await litellm.acompletion(
-            model=TEXT_MODEL,
-            api_key=api_key,
-            messages=mensajes_para_llm,
-            stream=True
-        )
-
-        async for chunk in response_stream:
-            token = chunk.choices[0].delta.content or ""
-            if token:
-                texto_acumulado += token
-                yield f"data: {json.dumps({'token': token})}\n\n"
-
-        # E. PERSISTENCIA FINAL CON TÍTULO
+        # E. PERSISTENCIA FINAL ÚNICA
         guardar_en_conversacion(
             user_id=user_id,
             conversation_id=conv_id,
@@ -668,16 +716,15 @@ async def generar_stream_alexis(
             intent=intent_detectado,
             title=titulo_chat
         )
-
         yield "data: [DONE]\n\n"
 
     except Exception as e:
         err_msg = f"⚠️ Error en streaming: {str(e)}"
+        logger.error(err_msg)
         yield f"data: {json.dumps({'token': err_msg, 'intent': 'ERROR'})}\n\n"
         yield "data: [DONE]\n\n"
 
-
-# --- PROCESADOR SÍNCRONO (FALLBACK) / NOTAS DE VOZ (FALLBACK) ---
+# --- PROCESADOR SÍNCRONO / NOTAS DE VOZ (FALLBACK) ---
 async def procesar_mensaje_alexis(
     message: str,
     cv_texto: str,
@@ -708,7 +755,7 @@ async def procesar_mensaje_alexis(
     mensaje_lower = message.lower()
     palabras_clima = ["tiempo", "clima", "temperatura", "grados", "lluvia", "meteorológico", "soleado", "nublado", "viento"]
     palabras_calendario = ["calendario", "agenda", "reunión", "reunion", "cita", "agendar", "evento", "recordatorio"]
-    palabras_gmail = ["correo", "correos", "email", "emails", "gmail", "bandeja de entrada", "inbox", "redactar", "mensaje"]
+    palabras_gmail = ["correo", "correos", "email", "emails", "gmail", "bandeja de entrada", "inbox", "redactar", "mensaje", "papelera"]
 
     # B. CLASIFICACIÓN DE INTENCIÓN
     if any(p in mensaje_lower for p in palabras_clima):
@@ -761,12 +808,66 @@ async def procesar_mensaje_alexis(
                 response="⚠️ No tienes vinculada tu cuenta de Google Workspace. Conéctala desde la barra superior para gestionar tu agenda."
             )
 
+        es_borrado = any(w in mensaje_lower for w in ["eliminar", "borrar", "cancela", "cancelar", "quitar"])
+        es_actualizacion = any(w in mensaje_lower for w in ["mover", "cambiar", "reprogramar", "posponer", "aplazar", "actualizar"])
         palabras_consulta = ["qué tengo", "que tengo", "cuáles", "cuales", "ver agenda", "listar", "próximos", "proximos", "tengo algo", "revisar agenda"]
         es_consulta_explicita = any(q in mensaje_lower for q in palabras_consulta)
         patron_crear = r'\b(crear|crea|añadir|añade|agrega|agendar|agenda|programa una|programa un|nuevo evento|nueva cita|nueva reunión)\b'
         es_creacion = bool(re.search(patron_crear, mensaje_lower)) and not es_consulta_explicita
 
-        if es_creacion:
+        # 1. Borrar evento
+        if es_borrado:
+            termino = await extraer_datos_borrado_evento(message, api_key)
+            try:
+                eventos = GoogleWorkspaceService.find_events_by_query(user_id, termino or message, max_results=1)
+                if eventos:
+                    ev = eventos[0]
+                    GoogleWorkspaceService.delete_event(user_id, ev["id"])
+                    resp = f"🗑️ **Evento eliminado:** *{ev.get('summary', 'Sin título')}* programado para `{ev.get('start', {}).get('dateTime', 'hora no disponible')}`."
+                else:
+                    resp = f"⚠️ No encontré ningún evento próximo que coincida con '{termino}' para eliminar."
+            except Exception as e:
+                logger.error(f"Error borrando evento: {e}")
+                resp = f"⚠️ Ocurrió un error al eliminar el evento: {str(e)}"
+            return AssistantResponse(intent="CALENDAR", response=resp)
+
+        # 2. Actualizar / Reprogramar evento
+        elif es_actualizacion:
+            datos_ev = await extraer_datos_evento(message, api_key, tz_name=USER_TIMEZONE)
+            termino = datos_ev.get("summary") if datos_ev else message
+            start_iso = datos_ev.get("start_time_iso") if datos_ev else None
+            end_iso = datos_ev.get("end_time_iso") if datos_ev else None
+
+            if datos_ev and validar_fecha_iso(start_iso) and validar_fecha_iso(end_iso):
+                try:
+                    eventos = GoogleWorkspaceService.find_events_by_query(user_id, termino or message, max_results=1)
+                    if eventos:
+                        ev = eventos[0]
+                        nuevo = GoogleWorkspaceService.update_event_time(
+                            user_id=user_id,
+                            event_id=ev["id"],
+                            new_start_iso=start_iso,
+                            new_end_iso=end_iso,
+                            new_summary=datos_ev.get("summary") or ev.get("summary"),
+                            timezone_str=USER_TIMEZONE
+                        )
+                        resp = (
+                            f"🔄 **Evento reprogramado con éxito:**\n\n"
+                            f"* **Título:** {nuevo.get('summary')}\n"
+                            f"* **Nueva fecha/hora:** `{nuevo.get('start', {}).get('dateTime')}`\n"
+                            f"* **Enlace:** [Ver en Calendar]({nuevo.get('htmlLink')})"
+                        )
+                    else:
+                        resp = f"⚠️ No encontré ningún evento próximo con el título '{termino}' para modificar."
+                except Exception as e:
+                    logger.error(f"Error actualizando evento: {e}")
+                    resp = f"⚠️ Ocurrió un error al reprogramar el evento: {str(e)}"
+            else:
+                resp = "⚠️ No pude determinar una nueva fecha y hora válidas para reprogramar la cita."
+            return AssistantResponse(intent="CALENDAR", response=resp)
+
+        # 3. Crear evento
+        elif es_creacion:
             datos_ev = await extraer_datos_evento(message, api_key, tz_name=USER_TIMEZONE)
             start_iso = datos_ev.get("start_time_iso") if datos_ev else None
             end_iso = datos_ev.get("end_time_iso") if datos_ev else None
@@ -786,16 +887,19 @@ async def procesar_mensaje_alexis(
                     description=datos_ev.get("description", ""),
                     timezone_str=USER_TIMEZONE
                 )
-                respuesta_texto = (
+                resp = (
                     f"📅 **Evento agendado con éxito**\n\n"
                     f"* **Título:** {nuevo_ev.get('summary')}\n"
                     f"* **Inicio:** `{nuevo_ev.get('start', {}).get('dateTime', start_iso)}`\n"
                     f"* **Fin:** `{nuevo_ev.get('end', {}).get('dateTime', end_iso)}`\n"
                     f"* **Enlace:** [Abrir en Google Calendar]({nuevo_ev.get('htmlLink')})"
                 )
-                return AssistantResponse(intent="CALENDAR", response=respuesta_texto)
+                return AssistantResponse(intent="CALENDAR", response=resp)
             except Exception as e:
+                logger.error(f"Error creando evento: {e}")
                 return AssistantResponse(intent="CALENDAR", response=f"⚠️ Ocurrió un fallo en el servicio de Calendar: {str(e)}")
+
+        # 4. Listar agenda
         else:
             try:
                 eventos = GoogleWorkspaceService.list_upcoming_events(user_id=user_id, max_results=6)
@@ -808,6 +912,7 @@ async def procesar_mensaje_alexis(
                 chat_res = litellm.completion(model=TEXT_MODEL, api_key=api_key, messages=[{"role": "user", "content": prompt_agenda}])
                 return AssistantResponse(intent="CALENDAR", response=chat_res.choices[0].message.content)
             except Exception as e:
+                logger.error(f"Error listando eventos: {e}")
                 return AssistantResponse(intent="CALENDAR", response=f"⚠️ No pude consultar tu calendario: {str(e)}")
 
     elif "GMAIL" in user_intent:
@@ -818,17 +923,43 @@ async def procesar_mensaje_alexis(
                 response="⚠️ Tu cuenta de Google no está conectada. Conéctala desde la barra superior para gestionar Gmail."
             )
 
-        palabras_enviar = ["enviar", "manda", "envía", "redactar", "escribir", "borrador"]
-        es_envio_o_borrador = any(w in mensaje_lower for w in palabras_enviar)
+        acciones_borrar = ["eliminar", "elimina", "borrar", "borra", "quitar", "quita"]
+        objetos_mail = ["correo", "email", "mensaje", "mail"]
+        es_borrado_mail = (
+            (any(a in mensaje_lower for a in acciones_borrar) and any(o in mensaje_lower for o in objetos_mail))
+            or "papelera" in mensaje_lower
+        )
 
-        if es_envio_o_borrador:
+        palabras_enviar = ["enviar", "manda", "envía", "redactar", "escribir", "borrador"]
+        es_envio_o_borrador = any(w in mensaje_lower for w in palabras_enviar) and not es_borrado_mail
+
+        # 1. Mover a la papelera
+        if es_borrado_mail:
+            query_mail = await extraer_query_borrado_email(message, api_key)
+            try:
+                resultado_trash = GoogleWorkspaceService.trash_email_by_query(user_id, query_mail or message)
+                if resultado_trash:
+                    resp = (
+                        f"🗑️ **Correo movido a la papelera:**\n\n"
+                        f"* **Asunto:** {resultado_trash.get('subject')}\n"
+                        f"* **ID:** `{resultado_trash.get('id')}`"
+                    )
+                else:
+                    resp = "⚠️ No se encontró ningún correo que coincida con esa descripción para enviar a la papelera."
+            except Exception as e:
+                logger.error(f"Error borrando correo: {e}")
+                resp = f"⚠️ Error al mover el correo a la papelera: {str(e)}"
+            return AssistantResponse(intent="GMAIL", response=resp)
+
+        # 2. Enviar o crear borrador
+        elif es_envio_o_borrador:
             datos_mail = await extraer_datos_email(message, api_key)
             destinatario = datos_mail.get("to") if datos_mail else None
 
             if not datos_mail or not validar_email(destinatario):
                 return AssistantResponse(
                     intent="GMAIL",
-                    response="Debes proporcionar una dirección de correo destinataria válida (ejemplo: `nombre@dominio.com`) para redactar o enviar el mensaje."
+                    response="Debes proporcionar una dirección de correo válida (ejemplo: `nombre@dominio.com`) para redactar o enviar el mensaje."
                 )
 
             solo_borrador = "borrador" in mensaje_lower or "redacta" in mensaje_lower
@@ -837,12 +968,7 @@ async def procesar_mensaje_alexis(
 
             try:
                 if solo_borrador:
-                    GoogleWorkspaceService.create_draft(
-                        user_id=user_id,
-                        to=destinatario,
-                        subject=asunto,
-                        body=cuerpo
-                    )
+                    GoogleWorkspaceService.create_draft(user_id=user_id, to=destinatario, subject=asunto, body=cuerpo)
                     resp = (
                         f"✉️ **Borrador creado en Gmail**\n\n"
                         f"* **Para:** `{destinatario}`\n"
@@ -850,12 +976,7 @@ async def procesar_mensaje_alexis(
                         f"* **Cuerpo:** {cuerpo}"
                     )
                 else:
-                    GoogleWorkspaceService.send_email(
-                        user_id=user_id,
-                        to=destinatario,
-                        subject=asunto,
-                        body=cuerpo
-                    )
+                    GoogleWorkspaceService.send_email(user_id=user_id, to=destinatario, subject=asunto, body=cuerpo)
                     resp = (
                         f"🚀 **Correo enviado exitosamente**\n\n"
                         f"* **Destinatario:** `{destinatario}`\n"
@@ -863,7 +984,10 @@ async def procesar_mensaje_alexis(
                     )
                 return AssistantResponse(intent="GMAIL", response=resp)
             except Exception as e:
+                logger.error(f"Error procesando correo: {e}")
                 return AssistantResponse(intent="GMAIL", response=f"⚠️ Ocurrió un error con el servicio de Gmail: {str(e)}")
+
+        # 3. Listar correos no leídos
         else:
             try:
                 correos = GoogleWorkspaceService.list_unread_emails(user_id=user_id, max_results=5)
@@ -876,6 +1000,7 @@ async def procesar_mensaje_alexis(
                 chat_res = litellm.completion(model=TEXT_MODEL, api_key=api_key, messages=[{"role": "user", "content": prompt_mails}])
                 return AssistantResponse(intent="GMAIL", response=chat_res.choices[0].message.content)
             except Exception as e:
+                logger.error(f"Error listando correos: {e}")
                 return AssistantResponse(intent="GMAIL", response=f"⚠️ No pude consultar tu bandeja de Gmail: {str(e)}")
 
     else:
@@ -885,7 +1010,6 @@ async def procesar_mensaje_alexis(
         }
         chat_res = litellm.completion(model=TEXT_MODEL, api_key=api_key, messages=[prompt_sistema, {"role": "user", "content": message}])
         return AssistantResponse(intent="GENERAL_CHAT", response=chat_res.choices[0].message.content)
-
 
 # --- ENDPOINTS PRINCIPALES ---
 
@@ -1015,10 +1139,10 @@ async def handle_assistant_voice(
     except Exception as e:
         if os.path.exists(nombre_temp):
             os.remove(nombre_temp)
+        logger.error(f"Error en endpoint de voz: {e}")
         raise HTTPException(status_code=500, detail=f"Error en nota de voz: {str(e)}")
 
-# --- UTILIDADES AVANZADAS (BÚSQUEDA Y AUTO-REPARACIÓN DE TÍTULOS) ---
-
+# --- BÚSQUEDA Y EXPORTACIÓN DE CONVERSACIONES ---
 @router.get("/conversations/search/{user_id}")
 async def search_user_conversations(user_id: str, q: str = Query("", description="Término a buscar")):
     try:
@@ -1081,11 +1205,9 @@ async def export_conversation_markdown(conversation_id: str):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error exportando conversación: {str(e)}")
 
-# --- SESIONES Y AUTO-REPARACIÓN RETROACTIVA DE TÍTULOS ---
-
+# --- SESIONES Y GESTIÓN DE CHATS ---
 @router.get("/conversations/{user_id}")
 async def get_user_conversations(user_id: str):
-    """Devuelve todas las sesiones del usuario y auto-repara títulos truncados de chats antiguos."""
     try:
         cursor = conversations_collection.find(
             {"user_id": user_id},
@@ -1095,7 +1217,6 @@ async def get_user_conversations(user_id: str):
         chats = []
         for c in cursor:
             titulo = c.get("title", "")
-            # Si el título antiguo quedó truncado con '...' o está vacío, se limpia y actualiza en Atlas
             if not titulo or str(titulo).endswith("...") or len(titulo) < 3:
                 primer_msg = ""
                 if c.get("messages") and len(c["messages"]) > 0:
@@ -1148,7 +1269,6 @@ async def get_user_chat_history(user_id: str):
         raise HTTPException(status_code=500, detail=f"Error al recuperar historial: {str(e)}")
 
 # --- DOCUMENTOS (RAG) Y CV ---
-
 @router.post("/upload-cv")
 async def handle_upload_cv(file: UploadFile = File(...), user_id: str = Form("guest_user")):
     if not file.filename.lower().endswith(".pdf"):
